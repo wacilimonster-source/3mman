@@ -11,6 +11,12 @@ import com.m3man.data.model.BaseResult;
 import com.m3man.parser.Parse91PornyVideo;
 import com.m3man.service.HlsDownloadService;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -29,6 +35,8 @@ import okhttp3.Response;
  * 调用方需保证在 IO 线程调用 {@link #resolve(DataManager, String)}（内部阻塞等待网络）。
  */
 public class PornyFallbackResolver {
+
+    private static final String TAG = "PornyFallbackResolver";
 
     private static final String UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -90,6 +98,157 @@ public class PornyFallbackResolver {
      * 探活：向 mp4 直链发 Range 1 字节请求。
      * 返回 true = CDN 放行（可正常下载）；false = 连接被拒/超时/非 2xx（多半被封锁，走备用源）。
      */
+    /**
+     * 受限视频的「可播地址」兜底：标题搜索 91porny，按相似度从高到低逐个试播页，
+     * 跳过通知分片（__vnotice）与指定 viewKey，返回第一个真正带分片的播放地址。
+     *
+     * @param excludeViewKey 已经在用的 viewKey（换源时排除，避免又拿到同一个受限地址）
+     * @param maxCandidates  最多尝试的候选数
+     * @return 可用 VideoResult；都不行返回 null
+     */
+    public static VideoResult resolvePlayable(DataManager dm, String title, String excludeViewKey, int maxCandidates) {
+        if (dm == null || TextUtils.isEmpty(title)) {
+            return null;
+        }
+        String kw = searchKeyword(title);
+        if (TextUtils.isEmpty(kw)) {
+            return null;
+        }
+        try {
+            BaseResult<List<V9MmanItem>> r = dm.searchPornyVideos(kw, 1).blockingFirst();
+            if (r == null || r.getData() == null || r.getData().isEmpty()) {
+                return null;
+            }
+            List<V9MmanItem> candidates = new ArrayList<>(r.getData());
+            Collections.sort(candidates, (a, b) -> Double.compare(
+                    b == null || b.getTitle() == null ? 0d : similarity(title, b.getTitle()),
+                    a == null || a.getTitle() == null ? 0d : similarity(title, a.getTitle())));
+            int tried = 0;
+            for (V9MmanItem it : candidates) {
+                if (it == null || TextUtils.isEmpty(it.getViewKey())) {
+                    continue;
+                }
+                if (!TextUtils.isEmpty(excludeViewKey) && excludeViewKey.equals(it.getViewKey())) {
+                    continue;
+                }
+                if (similarity(title, it.getTitle()) < MIN_SIMILARITY) {
+                    break;
+                }
+                if (tried++ >= maxCandidates) {
+                    break;
+                }
+                try {
+                    VideoResult vr = dm.loadPornyVideoUrl(it.getViewKey()).blockingFirst();
+                    if (vr != null && !TextUtils.isEmpty(vr.getVideoUrl()) && !isNoticePlaylist(vr.getVideoUrl())) {
+                        AppLog.i(TAG, "备用候选可用 viewKey=" + it.getViewKey());
+                        return vr;
+                    }
+                } catch (Exception e) {
+                    AppLog.w(TAG, "备用候选解析失败 viewKey=" + it.getViewKey() + " " + AppLog.cause(e));
+                }
+            }
+        } catch (Exception e) {
+            AppLog.w(TAG, "备用候选搜索失败 " + AppLog.cause(e));
+        }
+        return null;
+    }
+
+    /**
+     * 读 m3u8 总时长（秒）。用于识别「预览片段」：站点对受限视频会返回十几秒的公共预告清单，
+     * 直接播会让用户以为整条视频只有十几秒。
+     *
+     * @return 总秒数；读取失败返回 -1
+     */
+    public static int playlistSeconds(String m3u8Url) {
+        if (TextUtils.isEmpty(m3u8Url) || !m3u8Url.contains(".m3u8")) {
+            return -1;
+        }
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(m3u8Url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", UA);
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                char[] buf = new char[2048];
+                int n;
+                while ((n = reader.read(buf)) > 0 && sb.length() < 16384) {
+                    sb.append(buf, 0, n);
+                }
+            }
+            int total = 0;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("#EXTINF:\\s*([0-9.]+)").matcher(sb.toString());
+            while (m.find()) {
+                try {
+                    total += (int) Math.round(Double.parseDouble(m.group(1)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            return total;
+        } catch (Exception e) {
+            AppLog.w(TAG, "清单时长读取失败 " + AppLog.cause(e));
+            return -1;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /**
+     * 判 91porny 的「通知分片」播放列表。
+     * <p>
+     * 站点对受限视频（VIP / 仅站内播放）不返回真实分片，而是给一个只有
+     * {@code index0.ts?__vnotice=1002} 的 1 段清单，播放器表现为一直 0% 并报错 1002。
+     * 这里直接拉清单判断，命中即可改走备用地址。
+     */
+    public static boolean isNoticePlaylist(String m3u8Url) {
+        if (TextUtils.isEmpty(m3u8Url) || !m3u8Url.contains(".m3u8")) {
+            return false;
+        }
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(m3u8Url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("Range", "bytes=0-4095");
+            int code = conn.getResponseCode();
+            if (code / 100 != 2) {
+                AppLog.w(TAG, "清单探测非 2xx code=" + code + " url=" + m3u8Url);
+                return false;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                char[] buf = new char[1024];
+                int n;
+                while ((n = reader.read(buf)) > 0 && sb.length() < 4096) {
+                    sb.append(buf, 0, n);
+                }
+            }
+            String body = sb.toString();
+            boolean notice = body.contains("__vnotice=");
+            boolean hasSegments = body.contains("#EXTINF");
+            if (notice || !hasSegments) {
+                AppLog.w(TAG, "91porny 清单为通知分片 notice=" + notice + " hasSegments=" + hasSegments
+                        + " url=" + m3u8Url);
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            AppLog.w(TAG, "清单探测失败 " + AppLog.cause(e));
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
     public static boolean isAlive(OkHttpClient client, String mp4Url) {
         return isAlive(client, mp4Url, null);
     }

@@ -31,6 +31,7 @@ import com.m3man.rxjava.RxSchedulersHelper;
 import com.m3man.ui.download.DownloadPresenter;
 import com.m3man.ui.mman9video.favorite.FavoritePresenter;
 import com.m3man.utils.AppLog;
+import com.m3man.utils.PornyFallbackResolver;
 import com.m3man.utils.SDCardUtils;
 
 import org.jsoup.Jsoup;
@@ -69,6 +70,8 @@ public class PlayVideoPresenter extends MvpBasePresenter<PlayVideoView> implemen
     private final Source441447Client source441447Client;
     private final Context context;
     private int playbackGeneration;
+    /** 业务自定义失败文案（如 91porny 受限），优先于通用文案展示 */
+    private String pendingPlaybackError;
 
 //    private final WebView webView;
 
@@ -84,6 +87,76 @@ public class PlayVideoPresenter extends MvpBasePresenter<PlayVideoView> implemen
         this.context = context;
     }
 
+    /**
+     * 91porny 结果可用性兜底：命中「通知分片」时改用标题反查的备用地址，
+     * 反查也不可用则抛出明确错误，避免用户对着 0% 缓冲干等。
+     */
+    /** 把 "03:13" / "1:02:33" 解析成秒；解析失败返回 -1。 */
+    private int parseDurationSeconds(V9MmanItem item) {
+        if (item == null || TextUtils.isEmpty(item.getDuration())) {
+            return -1;
+        }
+        String[] parts = item.getDuration().trim().split(":");
+        try {
+            int secs = 0;
+            for (String part : parts) {
+                secs = secs * 60 + Integer.parseInt(part.trim());
+            }
+            return secs;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+    private VideoResult ensurePlayablePornyResult(VideoResult videoResult, V9MmanItem item) {
+        if (videoResult == null) {
+            return null;
+        }
+        String url = videoResult.getVideoUrl();
+        if (TextUtils.isEmpty(url) || !url.contains(".m3u8")) {
+            return videoResult;
+        }
+        if (!PornyFallbackResolver.isNoticePlaylist(url)) {
+            return videoResult;
+        }
+        String title = item == null ? "" : item.getTitle();
+        String key = item == null ? null : item.getViewKey();
+        AppLog.w(TAG, "91porny 返回通知分片，尝试标题反查备用地址 title=" + title);
+        // 1) 换 path 形态：/video/view/<hex> ↔ /video/viewhd/<hex>（两条 CDN 线路不同）
+        String altKey = null;
+        if (key != null && key.startsWith("hd/")) {
+            altKey = key.substring(3);
+        } else if (key != null && key.matches("[0-9a-f]{16,}")) {
+            altKey = "hd/" + key;
+        }
+        if (altKey != null) {
+            try {
+                VideoResult alt = dataManager.loadPornyVideoUrl(altKey).blockingFirst();
+                if (alt != null && !TextUtils.isEmpty(alt.getVideoUrl())
+                        && !PornyFallbackResolver.isNoticePlaylist(alt.getVideoUrl())) {
+                    // 另一线路常见是「十几秒公共预告」清单，遇到就跳过，避免整条视频只播十几秒
+                    int altSecs = PornyFallbackResolver.playlistSeconds(alt.getVideoUrl());
+                    int itemSecs = parseDurationSeconds(item);
+                    if (altSecs > 0 && itemSecs > 120 && altSecs * 3 < itemSecs) {
+                        AppLog.w(TAG, "另一线路是预告片段(" + altSecs + "s vs 视频 " + itemSecs + "s)，跳过 altKey=" + altKey);
+                    } else {
+                        AppLog.i(TAG, "同视频另一线路可用 altKey=" + altKey + " url=" + shortUrl(alt.getVideoUrl()));
+                        return alt;
+                    }
+                }
+            } catch (Exception e) {
+                AppLog.w(TAG, "同视频另一线路解析失败 altKey=" + altKey + " " + AppLog.cause(e));
+            }
+        }
+        // 2) 标题搜索其它同名投稿，逐个试到能播为止
+        VideoResult fallback = PornyFallbackResolver.resolvePlayable(dataManager, title, key, 3);
+        if (fallback != null && !TextUtils.isEmpty(fallback.getVideoUrl())) {
+            AppLog.i(TAG, "备用候选可用 url=" + shortUrl(fallback.getVideoUrl()));
+            return fallback;
+        }
+        AppLog.e(TAG, "91porny 该视频不可播（通知分片且无备用地址） url=" + shortUrl(url));
+        pendingPlaybackError = context.getString(R.string.play_porny_notice_blocked);
+        throw new RuntimeException(context.getString(R.string.play_porny_notice_blocked));
+    }
     void loadMainSiteCard(V9MmanItem item) {
         if (isLoadForUid()) {
             loadVideoUrl(item);
@@ -210,6 +283,9 @@ public class PlayVideoPresenter extends MvpBasePresenter<PlayVideoView> implemen
                         AppLog.i(TAG, "解析成功 viewKey=" + pornyViewKey + " 源=91porny url=" + shortUrl(videoResult.getVideoUrl()));
                         return videoResult;
                     })
+                    // 站点对受限视频只返回 __vnotice=1002 的通知分片（表现为一直 0% / 报错 1002），
+                    // 命中就用标题反查备用地址，仍不行则给明确提示，避免用户一直看缓冲。
+                    .map(videoResult -> ensurePlayablePornyResult(videoResult, v9MmanItem))
                     .retryWhen(new RetryWhenProcess(RetryWhenProcess.PROCESS_TIME))
                     .compose(RxSchedulersHelper.ioMainThread())
                     .compose(provider.bindUntilEvent(Lifecycle.Event.ON_DESTROY))
@@ -337,14 +413,21 @@ public class PlayVideoPresenter extends MvpBasePresenter<PlayVideoView> implemen
 
     private void reportPlaybackPageError(int generation, String viewKey, String detail, int code) {
         if (generation != playbackGeneration) return;
+        if (!TextUtils.isEmpty(pendingPlaybackError)) {
+            // 业务侧已给出明确原因（91porny 受限等），直接用它，别被通用文案盖掉
+            detail = pendingPlaybackError;
+            pendingPlaybackError = null;
+        }
         AppLog.e(TAG, "播放页请求或解析失败 viewKey=" + viewKey + " code=" + code);
         final String message;
         if (code >= 400 && code < 600) {
             message = context.getString(R.string.play_source_http_error, code);
-        } else if (TextUtils.isEmpty(detail) || code == ApiException.Error.UNKNOWN) {
-            message = context.getString(R.string.play_load_failed);
-        } else {
+        } else if (!TextUtils.isEmpty(detail) && !detail.startsWith("java.")
+                && !detail.contains("Exception") && !detail.contains("错误")) {
+            // 业务侧给的明确原因优先展示（例如 91porny 受限），裸异常文本才退回通用文案
             message = detail;
+        } else {
+            message = context.getString(R.string.play_load_failed);
         }
         ifViewAttached(view -> view.errorParseVideoUrl(message));
     }
