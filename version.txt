@@ -1,7 +1,7 @@
 {
-  "versionCode": 190,
-  "versionName": "1.0.157",
-  "updateMessage": "1) 修复播放页信息栏空白：打开即渲染标题/作者/简介，解析失败或站点受限时不再空白；2) 无作者时隐藏整行，消除孤立「作者：」标签；3) 全量复测通过（视频/推荐/搜索/我的/设置/日志/关于 + 杀进程重启）。",
-  "apkDownloadUrl": "https://github.com/wacilimonster-source/3mman/releases/download/v1.0.157/3mman_v1.0.157.apk",
-  "sha256": "81f8eb41d7e7e36a317352b66e2e1f3041c69defcf0e0e69c152d29a69b8fa3b"
+    "versionCode":  190,
+    "versionName":  "1.0.157",
+    "updateMessage":  "1) 修复播放页信息栏空白：打开即渲染标题/作者/简介，解析失败或站点受限时不再空白；\n2) 无作者时隐藏整行，消除孤立「作者：」标签；\n3) 全量复测通过（视频/推荐/搜索/我的/设置/日志/关于 + 杀进程重启）。",
+    "apkDownloadUrl":  "https://github.com/wacilimonster-source/3mman/releases/download/v1.0.157/3mman_v1.0.157.apk",
+    "sha256":  "81f8eb41d7e7e36a317352b66e2e1f3041c69defcf0e0e69c152d29a69b8fa3b"
 }
