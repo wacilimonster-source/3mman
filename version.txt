@@ -1,7 +1,7 @@
 {
-  "versionCode": 187,
-  "versionName": "1.0.154",
-  "updateMessage": "1. 91porny 来源下卡片「下载」实测可用：两个条目均已完成（100%），文件保存到 /sdcard/Movies/3mman/\n2. 卡片来源角标统一显示「91porny」（原「分分钟」）\n3. 下载链路补充诊断日志，出问题可在「我的 → 查看日志」自助排查",
-  "apkDownloadUrl": "https://github.com/wacilimonster-source/3mman/releases/download/v1.0.154/3mman_v1.0.154.apk",
-  "sha256": "16fbd110de2cfffffad5d6c6adefc38efb95cc4aed478cfa3501d7a7f5cb99dc"
+  "versionCode": 188,
+  "versionName": "1.0.155",
+  "updateMessage": "修复 91porny 个别视频提示 1002/一直 0% 不播放：自动识别站点通知分片，先换同视频另一线路并跳过十几秒预告，再找同名投稿；都不可用时直接给明确原因，不再无限缓冲。",
+  "apkDownloadUrl": "https://github.com/wacilimonster-source/3mman/releases/download/v1.0.155/3mman_v1.0.155.apk",
+  "sha256": "78ac7fabe9872bc4fa23a166505be27b4976d6c3c8b954f135a37f1ea73a6a14"
 }
