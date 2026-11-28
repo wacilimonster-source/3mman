@@ -1,7 +1,7 @@
 {
-  "versionCode": 188,
-  "versionName": "1.0.155",
-  "updateMessage": "修复 91porny 个别视频提示 1002/一直 0% 不播放：自动识别站点通知分片，先换同视频另一线路并跳过十几秒预告，再找同名投稿；都不可用时直接给明确原因，不再无限缓冲。",
-  "apkDownloadUrl": "https://github.com/wacilimonster-source/3mman/releases/download/v1.0.155/3mman_v1.0.155.apk",
-  "sha256": "78ac7fabe9872bc4fa23a166505be27b4976d6c3c8b954f135a37f1ea73a6a14"
+  "versionCode": 189,
+  "versionName": "1.0.156",
+  "updateMessage": "推荐全面改用 91porny 源数据：列表/分类/作者召回统一走 91porny，不再混入主站条目；新增可播性预探测，站点级限制（播放时提示 1002/仅预告）的视频直接从推荐流剔除，不再出现点了播不了的卡片；同时修复偶发整批加载失败（提示 Callable returned null 后一直加载失败）的问题。",
+  "apkDownloadUrl": "https://github.com/wacilimonster-source/3mman/releases/download/v1.0.156/3mman_v1.0.156.apk",
+  "sha256": "e93b47b01999512d3fe13f1d20edc1ab2c85c5f0ec4acdf7c2606828628d5c72"
 }
