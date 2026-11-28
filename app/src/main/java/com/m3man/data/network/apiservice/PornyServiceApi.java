@@ -15,6 +15,7 @@ import retrofit2.http.Query;
  * 91porny 为第三方聚合站，搜索不受官方 91porn 账号级冷却限制。
  * 搜索：/search?keywords=<kw>&page=<N>&sort=<...>&time=<...>&views=<...>
  * 主源播放：/video/view/<24位hex>（video 标签 data-src 属性，m3u8 HLS 流）
+ * 高清区列表链到 /video/viewhd/<hex>，但该页只有公共预告片，播放统一走 /video/view/<hex>。
  * 搜索结果可能包含长视频 /videos/view/<id>/<slug>/ 与精品 /vod/view/<key>；播放仍需支持对应路径。
  * 长视频 data-src 为 MP4 直链，精品 data-src 为 m3u8。
  * 作者：/author/<作者名>?page=<N>
@@ -43,12 +44,6 @@ public interface PornyServiceApi {
     Observable<String> getTadpoleVideoPlayPage(@Path("id") String id,
                                                @Path(value = "slug", encoded = true) String slug,
                                                @Header("Referer") String referer);
-
-    /** 高清原创区播放页（/video/viewhd/<hex>） */
-    @Headers({"Domain-Name: " + Api.PORNY_DOMAIN_NAME})
-    @GET("/video/viewhd/{key}")
-    Observable<String> getHdVideoPlayPage(@Path("key") String key,
-                                          @Header("Referer") String referer);
 
     /** 精品播放页 */
     @Headers({"Domain-Name: " + Api.PORNY_DOMAIN_NAME})

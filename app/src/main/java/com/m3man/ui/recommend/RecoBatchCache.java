@@ -7,6 +7,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.m3man.data.DataManager;
 import com.m3man.data.reco.RecoCandidate;
+import com.m3man.parser.Parse91PornyVideo;
 import com.m3man.perf.ExecutorRegistry;
 import com.m3man.perf.Perf;
 import com.m3man.perf.PerfFlags;
@@ -43,8 +44,11 @@ import io.reactivex.schedulers.Schedulers;
  */
 public final class RecoBatchCache {
 
-    /** 缓存格式版本：v1 为旧「裸 V9MmanItem 数组」，本类只读写 v2；v1 键保留不动（兼容可读）。 */
-    public static final int FORMAT_VERSION = 2;
+    /**
+     * 缓存格式版本：v1 为旧「裸 V9MmanItem 数组」，本类只读写 v2；v1 键保留不动（兼容可读）。
+     * v3：推荐召回来源从主站换成 91porny，v2 缓存的旧主站批次一律作废（读时版本不等即未命中）。
+     */
+    public static final int FORMAT_VERSION = 3;
     /** 缓存有效期：超过不自动起播旧批 */
     public static final long MAX_AGE_MS = 24L * 60 * 60 * 1000;
     /** 编码后大小上限（方案 §5-T01） */
@@ -188,11 +192,13 @@ public final class RecoBatchCache {
             if (it == null || TextUtils.isEmpty(it.viewKey)) {
                 continue;
             }
-            items.add(it);
             RecoCandidate c = it.toCandidate();
-            if (c != null) {
-                candidates.add(c);
+            // 推荐流只收 91porny 条目：非该来源的残留缓存不还原，避免混进推荐卡片
+            if (c == null || !Parse91PornyVideo.isPornySource(c.item)) {
+                continue;
             }
+            items.add(it);
+            candidates.add(c);
         }
         if (candidates.isEmpty()) {
             return CacheBatch.EMPTY;

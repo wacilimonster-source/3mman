@@ -46,6 +46,10 @@ public class PornyFallbackResolver {
     private static final double MIN_SIMILARITY = 0.5d;
     /** 探活只取 1 字节 */
     private static final String RANGE = "bytes=0-0";
+    /** 预告片段识别的最短声明时长（秒）：低于此值不判定，避免短视频被误杀 */
+    private static final int TEASER_GUARD_MIN_SECONDS = 120;
+    /** 预告片段判定倍数：清单总时长 ×3 仍小于声明时长即判为公共预告 */
+    private static final int TEASER_GUARD_RATIO = 3;
     private static final Pattern BRACKET_PREFIX = Pattern.compile("^\\s*\\[[^\\]]*\\]\\s*");
 
     private PornyFallbackResolver() {
@@ -247,6 +251,34 @@ public class PornyFallbackResolver {
                 conn.disconnect();
             }
         }
+    }
+
+    /**
+     * 站点级内容限制判定（唯一实现，播放页与推荐流共用）。
+     * <p>
+     * 91porny 对受限条目不返回真实分片，两种可观察表现：
+     * </p>
+     * <ol>
+     *   <li>清单是 1002 通知分片（{@link #isNoticePlaylist(String)} 命中）；</li>
+     *   <li>清单是站点公共预告（十几秒，所有受限条目共用），而列表页声明的时长明显更长。</li>
+     * </ol>
+     *
+     * @param mediaUrl        播放地址（非 m3u8 直接视为不受限，交给通用探活处理）
+     * @param declaredSeconds 列表页声明的时长（秒）；未知传 0 或负数
+     * @return true 表示该地址不能当正片播
+     */
+    public static boolean isSiteRestricted(String mediaUrl, int declaredSeconds) {
+        if (TextUtils.isEmpty(mediaUrl) || !mediaUrl.contains(".m3u8")) {
+            return false;
+        }
+        if (isNoticePlaylist(mediaUrl)) {
+            return true;
+        }
+        if (declaredSeconds > TEASER_GUARD_MIN_SECONDS) {
+            int seconds = playlistSeconds(mediaUrl);
+            return seconds > 0 && seconds * TEASER_GUARD_RATIO < declaredSeconds;
+        }
+        return false;
     }
 
     public static boolean isAlive(OkHttpClient client, String mp4Url) {

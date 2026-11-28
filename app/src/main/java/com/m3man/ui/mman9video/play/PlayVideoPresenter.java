@@ -115,39 +115,14 @@ public class PlayVideoPresenter extends MvpBasePresenter<PlayVideoView> implemen
         if (TextUtils.isEmpty(url) || !url.contains(".m3u8")) {
             return videoResult;
         }
-        if (!PornyFallbackResolver.isNoticePlaylist(url)) {
+        final int itemSecs = parseDurationSeconds(item);
+        if (!PornyFallbackResolver.isSiteRestricted(url, itemSecs)) {
             return videoResult;
         }
         String title = item == null ? "" : item.getTitle();
         String key = item == null ? null : item.getViewKey();
-        AppLog.w(TAG, "91porny 返回通知分片，尝试标题反查备用地址 title=" + title);
-        // 1) 换 path 形态：/video/view/<hex> ↔ /video/viewhd/<hex>（两条 CDN 线路不同）
-        String altKey = null;
-        if (key != null && key.startsWith("hd/")) {
-            altKey = key.substring(3);
-        } else if (key != null && key.matches("[0-9a-f]{16,}")) {
-            altKey = "hd/" + key;
-        }
-        if (altKey != null) {
-            try {
-                VideoResult alt = dataManager.loadPornyVideoUrl(altKey).blockingFirst();
-                if (alt != null && !TextUtils.isEmpty(alt.getVideoUrl())
-                        && !PornyFallbackResolver.isNoticePlaylist(alt.getVideoUrl())) {
-                    // 另一线路常见是「十几秒公共预告」清单，遇到就跳过，避免整条视频只播十几秒
-                    int altSecs = PornyFallbackResolver.playlistSeconds(alt.getVideoUrl());
-                    int itemSecs = parseDurationSeconds(item);
-                    if (altSecs > 0 && itemSecs > 120 && altSecs * 3 < itemSecs) {
-                        AppLog.w(TAG, "另一线路是预告片段(" + altSecs + "s vs 视频 " + itemSecs + "s)，跳过 altKey=" + altKey);
-                    } else {
-                        AppLog.i(TAG, "同视频另一线路可用 altKey=" + altKey + " url=" + shortUrl(alt.getVideoUrl()));
-                        return alt;
-                    }
-                }
-            } catch (Exception e) {
-                AppLog.w(TAG, "同视频另一线路解析失败 altKey=" + altKey + " " + AppLog.cause(e));
-            }
-        }
-        // 2) 标题搜索其它同名投稿，逐个试到能播为止
+        AppLog.w(TAG, "91porny 返回通知分片/预告片，尝试标题反查备用地址 title=" + title);
+        // 1) 标题搜索其它同名投稿，逐个试到能播为止
         VideoResult fallback = PornyFallbackResolver.resolvePlayable(dataManager, title, key, 3);
         if (fallback != null && !TextUtils.isEmpty(fallback.getVideoUrl())) {
             AppLog.i(TAG, "备用候选可用 url=" + shortUrl(fallback.getVideoUrl()));

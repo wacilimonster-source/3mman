@@ -10,6 +10,7 @@ import com.m3man.R;
 import com.m3man.data.DataManager;
 import com.m3man.data.db.entity.V9MmanItem;
 import com.m3man.data.db.entity.VideoResult;
+import com.m3man.parser.Parse91PornyVideo;
 import com.m3man.service.DownloadVideoService;
 import com.m3man.utils.AppLog;
 import com.m3man.utils.SDCardUtils;
@@ -127,9 +128,11 @@ class DownloadEnqueuer {
             final String path = target.getDownLoadPath(dataManager.getCustomDownloadVideoDirPath());
             DownloadDiag.append(viewKey, "enqueue=旧URL host=" + DownloadDiag.hostOf(url));
 
-            // 91porny hex viewKey → HLS 下载
-            boolean isPornyHex = viewKey != null && viewKey.matches("[0-9a-fA-F]{16,32}");
-            if (isPornyHex) {
+            // 91porny 条目 → HLS 下载。判定统一走 Parse91PornyVideo.isPornySource：
+            // v1.0.156 起 porny 还存在纯数字 ID / hd/ / videos/ / vod/ 等 key 形态，
+            // 早前「只认 16~32 位裸 hex」会把它们漏判成主站条目。
+            boolean isPornyItem = Parse91PornyVideo.isPornySource(target);
+            if (isPornyItem) {
                 return dataManager.loadPornyVideoUrl(viewKey)
                         .firstOrError()
                         .onErrorResumeNext(throwable -> {

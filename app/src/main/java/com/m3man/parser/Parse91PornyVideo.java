@@ -521,7 +521,9 @@ public class Parse91PornyVideo {
                 key = "vod/" + href.substring(idx + "/vod/view/".length());
             } else {
                 // 高清原创区（/video/viewhd/<hex>）与普通区（/video/view/<hex>）path 不同，
-                // 用 "hd/" 前缀区分，播放时分发到 /video/viewhd/。
+                // 用 "hd/" 前缀区分。注意 viewhd 页只给全站共用的 11 秒预告，播放时
+                // AppApiHelper.loadPornyVideoUrl 会剥掉 "hd/" 改走 /video/view/<hex>
+                // 取真实签名流，前缀仅用于去重与来源识别。
                 idx = href.indexOf("/video/viewhd/");
                 if (idx >= 0) {
                     key = "hd/" + href.substring(idx + "/video/viewhd/".length());

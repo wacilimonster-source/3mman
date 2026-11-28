@@ -7,6 +7,8 @@ import com.m3man.data.DataManager;
 import com.m3man.data.db.entity.V9MmanItem;
 import com.m3man.data.db.entity.VideoResult;
 import com.m3man.data.reco.RecoCandidate;
+import com.m3man.data.reco.RecoAvailability;
+import com.m3man.parser.Parse91PornyVideo;
 import com.m3man.utils.AppLog;
 import com.m3man.utils.PlayUiPrefs;
 import com.m3man.utils.GlideApp;
@@ -377,13 +379,13 @@ public class RecommendPrefetcher {
             }
             inFlight.add(viewKey);
         }
-        // M60：hex viewkey（20位十六进制）= 91porny 视频，走 91porny 解析器；其余走 9mman。
+        // M60：91porny 条目走 porny 解析器，9mman 条目走主站解析器。
+        // v1.0.156：key 形态有裸 hex、纯数字 ID、hd/<hex>、videos/<id>/<slug>、vod/<key>，
+        // 判定统一收口到 isPornyCandidate（标记优先 + 裸 hex 兜底），两处调用点共用同一口径。
         // M62：9mman 候选的 viewKey 恒带 "viewkey=" 前缀（extractViewKey 契约），必须完整传给
         // loadMman9VideoUrl（其入口已做归一化兜底）；v1.0.60 在此剥前缀导致推荐流 9mman 解析必败。
-        // 只有裸 key 且恰为纯 hex 才判定为 91porny 源。
-        final boolean isMmanPrefixed = viewKey != null && viewKey.startsWith("viewkey=");
-        final boolean isHexViewKey = !isMmanPrefixed && viewKey != null && viewKey.matches("[0-9a-fA-F]{16,32}");
-        final Observable<VideoResult> parseObs = isHexViewKey
+        final boolean isPornySource = isPornyCandidate(candidate);
+        final Observable<VideoResult> parseObs = isPornySource
                 ? dataManager.loadPornyVideoUrl(viewKey)
                 : dataManager.loadMman9VideoUrl(viewKey);
         disposables.add(Observable
@@ -392,6 +394,13 @@ public class RecommendPrefetcher {
                 .defer(new java.util.concurrent.Callable<Observable<VideoResult>>() {
                     @Override
                     public Observable<VideoResult> call() {
+                        // v1.0.156：推荐出队时的可播性判定已经解析过一次播放地址，命中即复用，
+                        // 避免同一条视频在「出队判定」和「预取解析」里各拉一遍播放页。
+                        VideoResult gateCached = RecoAvailability.freshResult(viewKey);
+                        if (gateCached != null && isReusableMediaUrl(gateCached.getVideoUrl())) {
+                            AppLog.i(TAG, "可播性判定缓存命中，跳过网络解析 viewKey=" + viewKey);
+                            return Observable.just(gateCached);
+                        }
                         VideoResult dbCached = loadDbCachedResult(viewKey);
                         if (dbCached != null) {
                             AppLog.i(TAG, "DB缓存直链命中，跳过网络解析 viewKey=" + viewKey);
@@ -404,13 +413,13 @@ public class RecommendPrefetcher {
                 .map(videoResult -> {
                     if (videoResult == null || TextUtils.isEmpty(videoResult.getVideoUrl())) {
                         AppLog.e("RecoPrefetcher", "推荐解析失败(空结果) viewKey=" + viewKey
-                                + " 源=" + (isHexViewKey ? "91porny" : "9mman")
+                                + " 源=" + (isPornySource ? "91porny" : "9mman")
                                 + " 代理=" + (dataManager.isOpenHttpProxy()
                                         ? dataManager.getProxyIpAddress() + ":" + dataManager.getProxyPort() : "关"));
                         throw new IllegalStateException("解析视频链接失败了");
                     }
                     AppLog.i("RecoPrefetcher", "推荐解析成功 viewKey=" + viewKey
-                            + " 源=" + (isHexViewKey ? "91porny" : "9mman")
+                            + " 源=" + (isPornySource ? "91porny" : "9mman")
                             + " url=" + shortUrl(videoResult.getVideoUrl()));
                     persist(videoResult, candidate.item);
                     return videoResult;
@@ -642,13 +651,32 @@ public class RecommendPrefetcher {
         }
     }
 
+    /**
+     * 预取/后台解析共用的来源路由（单一判定点）。
+     * <p>
+     * v1.0.156：91porny 分类页里混有「纯数字 ID」条目（如 /video/view/1626344067），
+     * 早前两处路由各自抄了一份「只认裸 hex」的判定，这些纯数字 key 被误判成 9mman
+     * → 向 www.91porn.com 发起 view_video.php 请求，既泄漏主站流量，又因主站同号
+     * 视频不同把列表标题改成别的视频名（日志「标题修正(站点列表页串位)」）。
+     * 现在统一以 {@link Parse91PornyVideo#isPornySource} 为准，只有裸 hex 兜底保留。
+     */
+    static boolean isPornyCandidate(RecoCandidate candidate) {
+        if (candidate == null) {
+            return false;
+        }
+        String viewKey = candidate.viewKey();
+        if (viewKey == null || viewKey.startsWith("viewkey=")) {
+            return false;
+        }
+        // 来源标记（sourceName="91porny"）优先；无标记时才用裸 hex 兜底
+        return Parse91PornyVideo.isPornySource(candidate.item)
+                || viewKey.matches("[0-9a-fA-F]{16,32}");
+    }
+
     /** 发起后台解析并登记到可取消表（不在 CompositeDisposable 里与前台混放） */
     private io.reactivex.disposables.Disposable parseTracked(final RecoCandidate candidate) {
         final String viewKey = candidate.viewKey();
-        final boolean isMmanPrefixed = viewKey != null && viewKey.startsWith("viewkey=");
-        final boolean isHexViewKey = !isMmanPrefixed && viewKey != null
-                && viewKey.matches("[0-9a-fA-F]{16,32}");
-        final Observable<VideoResult> parseObs = isHexViewKey
+        final Observable<VideoResult> parseObs = isPornyCandidate(candidate)
                 ? dataManager.loadPornyVideoUrl(viewKey)
                 : dataManager.loadMman9VideoUrl(viewKey);
         synchronized (inFlight) {

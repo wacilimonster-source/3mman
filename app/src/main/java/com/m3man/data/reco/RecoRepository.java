@@ -6,6 +6,8 @@ import android.text.TextUtils;
 import com.m3man.data.DataManager;
 import com.m3man.data.db.entity.V9MmanItem;
 import com.m3man.data.model.BaseResult;
+import com.m3man.parser.Parse91PornyVideo;
+import com.m3man.utils.AppLog;
 import com.m3man.utils.PlayUiPrefs;
 
 import java.io.InputStream;
@@ -34,12 +36,14 @@ import io.reactivex.schedulers.Schedulers;
 /**
  * 推荐候选仓库：负责「召回 → 打分 → 排序 → 出队」。
  * <p>
- * 召回来源（主源为视频分类，用户决策 #1）：
+ * 召回来源（全部取自 91porny，源站无需账号且有详细分类）：
  * <ul>
  *   <li>分类召回：按画像里的分类权重做加权采样，翻页游标各分类独立。</li>
  *   <li>作者召回：画像里高权重作者的视频列表，占比由 authorRecallRatio 控制。</li>
  *   <li>探索召回：随机分类，避免陷入信息茧房。</li>
  * </ul>
+ * 出队时再过一道 {@link RecoAvailability} 可播性闸门，站点级受限（1002 通知分片 /
+ * 公共预告片段）的条目不会进推荐流。
  *
  * 核心算法说明：
  * <ol>
@@ -61,15 +65,26 @@ import io.reactivex.schedulers.Schedulers;
  */
 public class RecoRepository {
 
-    /** 参与推荐的分类（排除 index 主页与 hd 会员专区） */
+    /** 首页混排（最新 + 高清混排，48 条/页）：ApiHelper.loadPornyList 用空 slug 表示 */
+    static final String SLUG_LATEST = "latest";
+    /**
+     * 参与推荐的 91porny 分类 slug（取自 /video 页左侧分类导航）。
+     * <p>排除两类：{@code hd} 会员高专区（受限比例高，探测成本换不回内容）、
+     * {@code videos} 蝌蚪长视频（播放页是 mp4 直链，列表无作者字段）。</p>
+     */
     static final String[] RECO_CATEGORIES = {
-            "watch", "hot", "rp", "long", "md", "tf", "mf", "rf", "top", "top1"
+            SLUG_LATEST, "hot-list", "top-favorite", "most-favorite", "month-discuss",
+            "recent-rating", "recent-favorite", "ori", "long-list", "longer-list",
+            "top-list", "top-last", "nonpaid"
     };
 
-    private static final String VIEW_TYPE = "basic";
     private static final int MAX_PAGE = 30;
-    /** 分类召回的翻页深度：撒到更深的页才能覆盖近 10 年里的较老视频 */
-    private static final int CATEGORY_DEPTH = 50;
+    /** 分类召回的翻页深度：撒到更深的页才能覆盖较老视频（91porny 分类页深翻会空，取 20） */
+    private static final int CATEGORY_DEPTH = 20;
+    /** 每批最多并行做几条可播性判定（每条＝播放页 + 播放清单两次请求） */
+    private static final int MAX_PLAYABILITY_PROBES = 3;
+    /** 受限条目被剔除后从池子里补几轮，避免一批出不满 */
+    private static final int MAX_DELIVER_ROUNDS = 3;
     /** 从「添加时间: 2024-05-01」这类文本里抽年份，锚定到日期分隔符避免误判播放量 */
     private static final Pattern YEAR_PATTERN = Pattern.compile("((?:19|20)\\d{2})[-/.年月]");
     /** 池子里最多缓存多少候选，超出丢弃低分项 */
@@ -353,21 +368,22 @@ public class RecoRepository {
                 }
                 synchronized (pool) {
                     if (countPassing() >= want) {
-                        return Observable.just(take(want));
+                        return deliverBatch(want, 0);
                     }
                 }
                 return fetchOneSource()
-                        .map(new Function<List<RecoCandidate>, List<RecoCandidate>>() {
+                        .flatMap(new Function<List<RecoCandidate>, Observable<List<RecoCandidate>>>() {
                             @Override
-                            public List<RecoCandidate> apply(List<RecoCandidate> fetched) {
+                            public Observable<List<RecoCandidate>> apply(List<RecoCandidate> fetched) {
                                 // 新入池的候选同样需要方向探测后再出队；同样放在锁外
                                 if (orientationFilter != PlayUiPrefs.FILTER_ALL || autoRotateLandscape) {
                                     probeOrientationsParallel(fetched);
                                 }
                                 synchronized (pool) {
                                     addToPool(fetched);
-                                    return take(want);
                                 }
+                                // 可播性闸门：91porny 站点级受限的条目直接不进推荐流
+                                return deliverBatch(want, 0);
                             }
                         });
             }
@@ -390,6 +406,90 @@ public class RecoRepository {
                 }
             }
         });
+    }
+
+    /**
+     * 出批：{@link #take(int)} 取候选后逐条做可播性判定，把 91porny 站点级受限
+     * （1002 通知分片 / 公共预告片段）的条目剔除，再从池子里补，最多补
+     * {@link #MAX_DELIVER_ROUNDS} 轮。
+     * <p>判定内部有播放页 + 播放清单两次网络请求，必须在 pool 锁外并行执行
+     * （resetSession() 在主线程调用，不能等锁）。</p>
+     */
+    private Observable<List<RecoCandidate>> deliverBatch(final int want, final int round) {
+        final List<RecoCandidate> batch;
+        synchronized (pool) {
+            batch = take(want);
+        }
+        if (batch.isEmpty()) {
+            return Observable.just(batch);
+        }
+        return Observable.fromIterable(batch)
+                .flatMap(new Function<RecoCandidate, Observable<RecoCandidate>>() {
+                    @Override
+                    public Observable<RecoCandidate> apply(final RecoCandidate c) {
+                        return playabilityGate(c, new java.util.concurrent.Callable<Boolean>() {
+                            @Override
+                            public Boolean call() {
+                                return RecoAvailability.isPlayable(dataManager, c);
+                            }
+                        });
+                    }
+                }, MAX_PLAYABILITY_PROBES)
+                .toList()
+                .toObservable()
+                .flatMap(new Function<List<RecoCandidate>, Observable<List<RecoCandidate>>>() {
+                    @Override
+                    public Observable<List<RecoCandidate>> apply(final List<RecoCandidate> kept) {
+                        if (kept.size() >= want || round >= MAX_DELIVER_ROUNDS) {
+                            return Observable.just(kept);
+                        }
+                        boolean hasMore;
+                        synchronized (pool) {
+                            hasMore = !pool.isEmpty();
+                        }
+                        if (!hasMore) {
+                            return Observable.just(kept);
+                        }
+                        return deliverBatch(want - kept.size(), round + 1)
+                                .map(new Function<List<RecoCandidate>, List<RecoCandidate>>() {
+                                    @Override
+                                    public List<RecoCandidate> apply(List<RecoCandidate> more) {
+                                        kept.addAll(more);
+                                        return kept;
+                                    }
+                                });
+                    }
+                });
+    }
+
+    /**
+     * 单条候选的可播性闸门流：判为可播输出该候选，判为不可播（含判定返回 null）输出空流
+     * （即从这一批里摘掉）。
+     * <p>不能用 {@code fromCallable} 直接返回「候选或 null」来表示剔除：RxJava2 的
+     * fromCallable 禁止 null，会抛 {@code NullPointerException: Callable returned null}，
+     * 一条站点级受限条目就能把整批打挂。</p>
+     * <p>判定抛异常时放行并记 warn——瞬时失败不该吃掉内容，与
+     * {@link RecoAvailability} 的 fail-open 口径一致。</p>
+     */
+    static Observable<RecoCandidate> playabilityGate(final RecoCandidate candidate,
+                                                     final java.util.concurrent.Callable<Boolean> check) {
+        return Observable.fromCallable(check)
+                .subscribeOn(Schedulers.io())
+                .onErrorReturn(new Function<Throwable, Boolean>() {
+                    @Override
+                    public Boolean apply(Throwable throwable) {
+                        AppLog.w("RecoRepo", "可播性判定异常按可播放行 " + AppLog.cause(throwable));
+                        return Boolean.TRUE;
+                    }
+                })
+                .flatMap(new Function<Boolean, Observable<RecoCandidate>>() {
+                    @Override
+                    public Observable<RecoCandidate> apply(Boolean playable) {
+                        return Boolean.TRUE.equals(playable)
+                                ? Observable.just(candidate)
+                                : Observable.<RecoCandidate>empty();
+                    }
+                });
     }
 
     /** 只拉取、不出队（预热池子用） */
@@ -415,6 +515,7 @@ public class RecoRepository {
 
         List<String> topAuthors = profile.topAuthors(5, 1.0d);
         // L-fix：过滤本会话已失效的作者 token，避免反复打 404 后整批失败
+        // （「n:作者名」这类无 uid 的键已由 RecoProfile.topAuthors 过滤，这里不再重复判定）
         java.util.List<String> usableAuthors = new java.util.ArrayList<>();
         if (!topAuthors.isEmpty()) {
             synchronized (skippedAuthors) {
@@ -438,49 +539,42 @@ public class RecoRepository {
 
     private Observable<List<RecoCandidate>> fetchCategory(final String rawCategory, final int from) {
         // 翻页游标：以较高概率落在前面的「较新」页，其余均匀撒到更深的页，
-        // 让近 10 年（含较老）的视频都有机会进入推荐，而不是只推最新一批。
+        // 让较早的视频也有机会进入推荐，而不是只推最新一批。
         final int page;
         if (random.nextFloat() < 0.55f) {
             page = 1 + random.nextInt(3);              // 1~3：较新
         } else {
-            page = 1 + random.nextInt(CATEGORY_DEPTH); // 1~50：较旧，覆盖更早年代
+            page = 1 + random.nextInt(CATEGORY_DEPTH); // 1~CATEGORY_DEPTH：较旧，覆盖更早年代
         }
-        // top1（上月最热）在服务端是 category=top&m=-1
-        final String category = "top1".equals(rawCategory) ? "top" : rawCategory;
-        final String m = "top1".equals(rawCategory) ? "-1" : null;
-
-        Observable<BaseResult<List<V9MmanItem>>> ob;
-        if ("watch".equals(rawCategory)) {
-            ob = dataManager.loadMman9VideoRecentUpdates(rawCategory, page, false, false);
-        } else {
-            ob = dataManager.loadMman9VideoByCategory(category, VIEW_TYPE, page, m, false, false);
-        }
-        return ob.map(new Function<BaseResult<List<V9MmanItem>>, List<RecoCandidate>>() {
-            @Override
-            public List<RecoCandidate> apply(BaseResult<List<V9MmanItem>> result) {
-                return toCandidates(result, rawCategory, from);
-            }
-        })
-        // M98：错误不再用 onErrorReturn 吞成空批（空批会驱动「连续空批→noMore」限流，
-        // 把瞬时网络失败误判成「没有更多」）。改为原样向下游传播，由 UI 层走
-        // 失败分支处理：不计数、不置 noMore；仅维护 consecutiveFailures 统计。
-        .doOnError(new io.reactivex.functions.Consumer<Throwable>() {
-            @Override
-            public void accept(Throwable throwable) {
-                consecutiveFailures++;
-            }
-        });
+        // 91porny 列表页：空 slug = 首页混排（/?page=N），其余走 /video/category/<slug>/<page>
+        final String slug = SLUG_LATEST.equals(rawCategory) ? "" : rawCategory;
+        return dataManager.loadPornyList(slug, page)
+                .map(new Function<BaseResult<List<V9MmanItem>>, List<RecoCandidate>>() {
+                    @Override
+                    public List<RecoCandidate> apply(BaseResult<List<V9MmanItem>> result) {
+                        return toCandidates(result, rawCategory, from);
+                    }
+                })
+                // M98：错误不再用 onErrorReturn 吞成空批（空批会驱动「连续空批→noMore」限流，
+                // 把瞬时网络失败误判成「没有更多」）。改为原样向下游传播，由 UI 层走
+                // 失败分支处理：不计数、不置 noMore；仅维护 consecutiveFailures 统计。
+                .doOnError(new io.reactivex.functions.Consumer<Throwable>() {
+                    @Override
+                    public void accept(Throwable throwable) {
+                        consecutiveFailures++;
+                    }
+                });
     }
 
-    private Observable<List<RecoCandidate>> fetchAuthor(final String uid) {
-        final int page = nextPage(authorPage, uid);
-        return dataManager.loadMman9authorVideos(uid, "public", page, false)
+    private Observable<List<RecoCandidate>> fetchAuthor(final String authorId) {
+        final int page = nextPage(authorPage, authorId);
+        return dataManager.loadPornyAuthorVideos(authorId, page)
                 .map(new Function<BaseResult<List<V9MmanItem>>, List<RecoCandidate>>() {
                     @Override
                     public List<RecoCandidate> apply(BaseResult<List<V9MmanItem>> result) {
                         List<RecoCandidate> list = toCandidates(result, null, RecoCandidate.FROM_AUTHOR);
                         for (RecoCandidate c : list) {
-                            c.authorKey = uid;
+                            c.authorKey = authorId;
                         }
                         return list;
                     }
@@ -492,18 +586,18 @@ public class RecoRepository {
                         consecutiveFailures++;
                     }
                 })
-                // L-fix（Bug1 复查修复）：作者 UID 是加密临时 token，过期后 uvideos.php 必 404
-                // （与 M92g 作者页同一问题，但推荐链路此前未接入自愈）。这里不再让单路炸掉整批：
-                // 先把该作者标记为本会话跳过，再降级到探索分类补一批，保证推荐始终有内容。
+                // L-fix（Bug1 复查修复）：作者页对已改名/已注销的作者会 404。
+                // 这里不再让单路炸掉整批：先把该作者标记为本会话跳过，再降级到探索分类补一批。
                 .onErrorResumeNext(new io.reactivex.functions.Function<
                         Throwable, io.reactivex.ObservableSource<? extends java.util.List<RecoCandidate>>>() {
                     @Override
                     public io.reactivex.ObservableSource<? extends java.util.List<RecoCandidate>> apply(Throwable t) {
                         synchronized (skippedAuthors) {
-                            skippedAuthors.add(uid);
+                            skippedAuthors.add(authorId);
                         }
                         consecutiveFailures++;
-                        android.util.Log.w("RecoRepo", "作者源 token 失效已降级为探索分类");
+                        AppLog.w("RecoRepo", "作者页拉取失败已降级为探索分类 author=" + authorId + " "
+                                + AppLog.cause(t));
                         return fetchCategory(randomCategory(), RecoCandidate.FROM_EXPLORE);
                     }
                 });
@@ -525,6 +619,10 @@ public class RecoRepository {
         for (int i = 0; i < size; i++) {
             V9MmanItem item = items.get(i);
             if (item == null || TextUtils.isEmpty(item.getViewKey())) {
+                continue;
+            }
+            // 推荐召回只收 91porny 条目：解析口径任何一处偏差都不该让主站条目混进池子/缓存
+            if (!Parse91PornyVideo.isPornySource(item)) {
                 continue;
             }
             // M77：年代「超过 maxAgeYears 一刀切」改为软策略——把 info 里解析出的

@@ -283,8 +283,12 @@ public class AppApiHelper implements ApiHelper {
                     .map(html -> Parse91PornyVideo.parseVideoPlayUrl(html, addressHelper.getPornyAddress()));
         }
         if (Parse91PornyVideo.isHdViewKey(viewKey)) {
+            // 高清区列表把卡片链到 /video/viewhd/<hex>，但该页 <video data-src> 恒指向
+            // 公共预告 hlsd/js10/index.m3u8（实测 11 秒，全站共用）；同一 hex 在
+            // /video/view/<hex> 才返回真实签名流（cdn2.jiuse3.cloud/s/<sig>/.../index.m3u8）。
+            // 所以 hd/ 键直接走普通播放页，键前缀仍保留用于去重与来源识别。
             String key = viewKey.substring("hd/".length());
-            return pornyServiceApi.getHdVideoPlayPage(key, HeaderUtils.getPornyHeader(addressHelper))
+            return pornyServiceApi.getVideoPlayPage(key, HeaderUtils.getPornyHeader(addressHelper))
                     .map(html -> Parse91PornyVideo.parseVideoPlayUrl(html, addressHelper.getPornyAddress()));
         }
         if (Parse91PornyVideo.isPremiumViewKey(viewKey)) {
