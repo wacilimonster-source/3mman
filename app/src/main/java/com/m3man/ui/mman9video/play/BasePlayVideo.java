@@ -169,6 +169,8 @@ public abstract class BasePlayVideo extends MvpActivity<PlayVideoView, PlayVideo
         setupFullScreenPlayer();
         initPlayerView();
         initIntentData();
+        // 静态信息先落地：解析结果就绪前（尤其受限/失败时）标题与作者不会是一片空白
+        bindStaticPlayInfo();
         initDialog();
         initLoadHelper();
         initData();
@@ -192,6 +194,42 @@ public abstract class BasePlayVideo extends MvpActivity<PlayVideoView, PlayVideo
         skipPage = getIntent().getIntExtra(Keys.KEY_INTENT_SKIP_PAGE, 0);
         position = getIntent().getIntExtra(Keys.KEY_INTENT_SCROLL_TO_POSITION, 0);
         localVideoPath = getIntent().getStringExtra(Keys.KEY_INTENT_LOCAL_VIDEO_PATH);
+    }
+
+    /**
+     * 打开播放页时先用 Intent 实体渲染信息栏：标题/作者/简介。
+     * 解析结果（VideoResult）就绪后由 {@link #setToolBarLayoutInfo(V9MmanItem)} 覆盖；
+     * 解析失败或站点受限时这一层就是最终展示，避免出现空白信息栏和孤立"作者："标签。
+     */
+    private void bindStaticPlayInfo() {
+        if (v9MmanItem == null) {
+            return;
+        }
+        try {
+            String title = v9MmanItem.getTitle();
+            if (!TextUtils.isEmpty(title)) {
+                tvPlayVideoTitle.setText(title);
+            }
+            applyAuthorRow(v9MmanItem.getAuthorText());
+            String itemInfo = v9MmanItem.getInfo();
+            if (!TextUtils.isEmpty(itemInfo)) {
+                tvPlayVideoInfo.setText(itemInfo);
+                tvPlayVideoInfo.setVisibility(View.VISIBLE);
+            }
+        } catch (Exception e) {
+            AppLog.w(TAG, "bindStaticPlayInfo 异常 " + AppLog.cause(e));
+        }
+    }
+
+    /**
+     * 作者行（标签 / 作者名 / 收藏按钮）按是否有作者整体显隐，避免留下孤立的"作者："。
+     */
+    private void applyAuthorRow(String author) {
+        boolean hasAuthor = !TextUtils.isEmpty(author) && !TextUtils.isEmpty(author.trim());
+        findViewById(R.id.tv_play_video_author_).setVisibility(hasAuthor ? View.VISIBLE : View.GONE);
+        tvPlayVideoAuthor.setText(hasAuthor ? author.trim() : "");
+        tvPlayVideoAuthor.setVisibility(hasAuthor ? View.VISIBLE : View.GONE);
+        tvFavoriteAuthor.setVisibility(hasAuthor ? View.VISIBLE : View.GONE);
     }
 
     /**
@@ -406,6 +444,8 @@ public abstract class BasePlayVideo extends MvpActivity<PlayVideoView, PlayVideo
             if (!TextUtils.isEmpty(displayTitle)) {
                 tvPlayVideoTitle.setText(displayTitle);
             }
+            // 没有解析结果时仍然保留实体自带的作者信息，作者为空则整行隐藏
+            applyAuthorRow(v9MmanItem.getAuthorText());
             return;
         }
         try {
@@ -420,9 +460,16 @@ public abstract class BasePlayVideo extends MvpActivity<PlayVideoView, PlayVideo
             if (TextUtils.isEmpty(ownerName) || ownerName.trim().matches("\\d+")) {
                 ownerName = v9MmanItem.getAuthorText();
             }
-            tvPlayVideoAuthor.setText(ownerName);
-            tvPlayVideoAddDate.setText(videoResult.getAddDate());
-            tvPlayVideoInfo.setText(videoResult.getUserOtherInfo());
+            applyAuthorRow(ownerName);
+            String addDate = videoResult.getAddDate();
+            tvPlayVideoAddDate.setText(addDate);
+            tvPlayVideoAddDate.setVisibility(TextUtils.isEmpty(addDate) ? View.GONE : View.VISIBLE);
+            String userOtherInfo = videoResult.getUserOtherInfo();
+            if (TextUtils.isEmpty(userOtherInfo)) {
+                userOtherInfo = v9MmanItem.getInfo();
+            }
+            tvPlayVideoInfo.setText(userOtherInfo);
+            tvPlayVideoInfo.setVisibility(TextUtils.isEmpty(userOtherInfo) ? View.GONE : View.VISIBLE);
             refreshAuthorFavoriteState();
         } catch (Exception e) {
             // M69：detached 实体或关联缺失时保底只显示标题，不让信息栏拖垮播放
@@ -430,6 +477,7 @@ public abstract class BasePlayVideo extends MvpActivity<PlayVideoView, PlayVideo
             if (!TextUtils.isEmpty(displayTitle)) {
                 tvPlayVideoTitle.setText(displayTitle);
             }
+            applyAuthorRow(v9MmanItem.getAuthorText());
         }
     }
 
